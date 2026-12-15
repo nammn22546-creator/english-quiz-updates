@@ -1,0 +1,45 @@
+name: Prune old releases
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * 1"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: prune-old-releases
+  cancel-in-progress: false
+
+jobs:
+  prune:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete releases older than the newest 3
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          KEEP: "3"
+        run: |
+          set -euo pipefail
+          latest_tag="$(gh api "repos/${REPO}/releases/latest" --jq '.tag_name' 2>/dev/null || true)"
+          echo "Latest release tag (protected): ${latest_tag:-<none>}"
+          gh api --paginate "repos/${REPO}/releases?per_page=100" --jq '.[] | {id, tag_name, published_at, created_at}' > releases.jsonl
+          total="$(wc -l < releases.jsonl | tr -d ' ')"
+          echo "Total releases: ${total}"
+          jq -s --argjson keep "${KEEP}" --arg latest "${latest_tag}" 'sort_by(.published_at // .created_at) | reverse | . as $sorted | {keep: ($sorted[:$keep] | map(.tag_name)), delete: ($sorted[$keep:] | map(select(.tag_name != $latest)) | map({id, tag_name}))}' releases.jsonl > plan.json
+          echo "Keeping: $(jq -r '.keep | join(", ")' plan.json)"
+          echo "Deleting $(jq '.delete | length' plan.json) release(s):"
+          jq -r '.delete[] | "  - \(.tag_name) (id \(.id))"' plan.json
+          jq -c '.delete[]' plan.json | while read -r rel; do
+            id="$(echo "${rel}" | jq -r '.id')"
+            tag="$(echo "${rel}" | jq -r '.tag_name')"
+            echo "Deleting release ${tag} (id ${id}) and its tag..."
+            gh api -X DELETE "repos/${REPO}/releases/${id}"
+            gh api -X DELETE "repos/${REPO}/git/refs/tags/${tag}" || echo "  tag ${tag} already gone or could not be deleted"
+          done
+          echo "Done. Remaining releases:"
+          gh api "repos/${REPO}/releases?per_page=100" --jq 'sort_by(.published_at // .created_at) | reverse | .[] | "  \(.tag_name)  \(.published_at // .created_at)"'
